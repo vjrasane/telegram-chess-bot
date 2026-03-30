@@ -20,6 +20,6 @@ WORKDIR /app
 COPY --from=builder /app/.venv .venv/
 COPY --from=builder /app/src src/
 
-ENV PATH="/app/.venv/bin:$PATH"
+ENV PATH="/app/.venv/bin:/usr/games:$PATH"
 
 CMD ["python", "-m", "chess_bot.bot"]
