@@ -1,0 +1,13 @@
+.devenv.flake.nix
+.pre-commit-config.yaml
+.devenv/
+.devenv.*/
+.direnv
+.vscode
+.env
+*.env
+!.envrc
+.claude/settings.*.json
+__pycache__/
+*.pyc
+*.db
