@@ -99,6 +99,8 @@ async def chess_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.message.reply_text(
                 "/chess <move> — play a move (e.g. e4, Nf3, O-O)\n"
                 "/chess takeback — undo your last move and the engine's response\n"
+                "/chess replace <move> — replace the engine's last move\n"
+                "/chess hint — show top move suggestions with arrows\n"
                 "/chess resign — resign the current game\n"
                 "/chess help — show this help\n"
                 "Alias: /c"
@@ -186,43 +188,56 @@ async def chess_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await send_board(update, state, board, "Took back last move. Your turn.")
         return
 
+    if move_str.lower() == "hint":
+        if board.turn != state.player_color:
+            await update.message.reply_text("It's not your turn.")
+            return
+        hints = await get_hints(board)
+        if not hints:
+            await update.message.reply_text("No hints available.")
+            return
+        arrows = []
+        lines = []
+        for hint in hints:
+            san = board.san(hint.move)
+            color = ARROW_COLOR_OPENING if hint.source == Source.OPENING else ARROW_COLOR_ENGINE
+            label = "book" if hint.source == Source.OPENING else "engine"
+            arrows.append(Arrow(hint.move.from_square, hint.move.to_square, color=color))
+            lines.append(f"{san} ({label})")
+        png = render_board(board, orientation=state.player_color, arrows=arrows)
+        caption = "Hints: " + ", ".join(lines)
+        await update.message.reply_photo(photo=BytesIO(png), caption=caption)
+        return
+
+    if move_str.lower() == "replace":
+        if len(args) < 2:
+            await update.message.reply_text("Usage: /chess replace <move>")
+            return
+        moves = state.move_history.split()
+        if not moves or board.turn == state.player_color:
+            await update.message.reply_text("Nothing to replace — it's your turn.")
+            return
+        board = chess.Board()
+        for uci in moves[:-1]:
+            board.push_uci(uci)
+        try:
+            board = apply_move(board, args[1])
+        except IllegalMoveError as e:
+            await update.message.reply_text(f"Illegal move: {e.move_str}")
+            return
+        state.fen = board.fen()
+        state.move_history = " ".join(moves[:-1] + [board.peek().uci()])
+        await storage.save(state)
+        san = board_san(board, board.peek())
+        await send_board(update, state, board, f"Replaced engine move with {san}. Your turn.")
+        return
+
     if move_str.lower() == "resign":
         await storage.delete(chat_id)
         await update.message.reply_text("You resigned. Send /chess to start a new game.")
         return
 
     await play_user_move(update, state, move_str)
-
-
-async def hint_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
-    state = await storage.get(chat_id)
-    if state is None or chess.Board(state.fen).is_game_over():
-        await update.message.reply_text("No active game. Start one with /chess")
-        return
-
-    board = state.board()
-    if board.turn != state.player_color:
-        await update.message.reply_text("It's not your turn.")
-        return
-
-    hints = await get_hints(board)
-    if not hints:
-        await update.message.reply_text("No hints available.")
-        return
-
-    arrows = []
-    lines = []
-    for hint in hints:
-        san = board.san(hint.move)
-        color = ARROW_COLOR_OPENING if hint.source == Source.OPENING else ARROW_COLOR_ENGINE
-        label = "book" if hint.source == Source.OPENING else "engine"
-        arrows.append(Arrow(hint.move.from_square, hint.move.to_square, color=color))
-        lines.append(f"{san} ({label})")
-
-    png = render_board(board, orientation=state.player_color, arrows=arrows)
-    caption = "Hints: " + ", ".join(lines)
-    await update.message.reply_photo(photo=BytesIO(png), caption=caption)
 
 
 def _game_over_text(board: chess.Board) -> str:
@@ -281,7 +296,6 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler(["chess", "c"], chess_command))
-    app.add_handler(CommandHandler("hint", hint_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
     app.run_polling()
 
