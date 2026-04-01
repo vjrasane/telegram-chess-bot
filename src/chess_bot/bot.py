@@ -3,8 +3,8 @@ import random
 from io import BytesIO
 
 import chess
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from chess.svg import Arrow
 
@@ -214,7 +214,18 @@ async def chess_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if engine_sans:
             parts.append("Engine: " + ", ".join(engine_sans))
         caption = "\n".join(parts)
-        await update.message.reply_photo(photo=BytesIO(png), caption=caption)
+        buttons = [
+            InlineKeyboardButton(
+                text=board.san(hint.move),
+                callback_data=f"hint:{hint.move.uci()}",
+            )
+            for hint in hints
+        ]
+        rows = [[b] for b in buttons]
+        markup = InlineKeyboardMarkup(rows)
+        await update.message.reply_photo(
+            photo=BytesIO(png), caption=caption, reply_markup=markup,
+        )
         return
 
     if move_str.lower() == "replace":
@@ -263,6 +274,55 @@ def _game_over_text(board: chess.Board) -> str:
     return "Game over."
 
 
+async def hint_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    state = await storage.get(chat_id)
+    if state is None:
+        return
+    board = state.board()
+    if board.turn != state.player_color:
+        return
+
+    uci = query.data.removeprefix("hint:")
+    try:
+        board = apply_move(board, uci)
+    except IllegalMoveError:
+        return
+
+    state.fen = board.fen()
+    state.move_history = append_move(state.move_history, board.peek())
+
+    if board.is_game_over():
+        await storage.delete(chat_id)
+        png = render_board(board, orientation=state.player_color)
+        await query.message.reply_photo(
+            photo=BytesIO(png), caption=_game_over_text(board),
+        )
+        return
+
+    await storage.save(state)
+
+    skill = elo_to_skill(state.elo)
+    result = await get_best_move(board, skill=skill)
+    board = apply_move(board, result.move.uci())
+
+    state.fen = board.fen()
+    state.move_history = append_move(state.move_history, board.peek())
+    await storage.save(state)
+
+    eval_str = format_score(result)
+    caption = f"{board_san(board, board.peek())} ({eval_str}, {result.source.value})"
+
+    if board.is_game_over():
+        await storage.delete(state.chat_id)
+        caption += f"\n{_game_over_text(board)}"
+
+    png = render_board(board, orientation=state.player_color)
+    await query.message.reply_photo(photo=BytesIO(png), caption=caption)
+
+
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").strip()
     if not text or " " in text or len(text) > MAX_MOVE_LEN:
@@ -304,6 +364,7 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler(["chess", "c"], chess_command))
+    app.add_handler(CallbackQueryHandler(hint_callback, pattern=r"^hint:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
     app.run_polling()
 

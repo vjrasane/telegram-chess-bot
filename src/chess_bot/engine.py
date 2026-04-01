@@ -27,6 +27,7 @@ class HintMove(BaseModel):
 
     move: chess.Move
     source: Source
+    score: chess.engine.PovScore | None = None
 
 
 class CloudEvalPv(BaseModel):
@@ -53,6 +54,8 @@ class OpeningMove(BaseModel):
 class OpeningResponse(BaseModel):
     moves: list[OpeningMove]
 
+
+MAX_HINTS = 8
 
 LICHESS_CLOUD_EVAL_URL = "https://lichess.org/api/cloud-eval"
 LICHESS_OPENING_URL = "https://explorer.lichess.org/masters"
@@ -165,7 +168,7 @@ async def _stockfish_hints(
             board, chess.engine.Limit(depth=20), multipv=count,
         )
         return [
-            HintMove(move=info["pv"][0], source=Source.STOCKFISH)
+            HintMove(move=info["pv"][0], source=Source.STOCKFISH, score=info["score"])
             for info in results
         ]
     finally:
@@ -187,19 +190,39 @@ async def get_hints(
         _suppress(opening_task)
 
     engine_moves = await engine_task
+    engine_by_uci = {m.move.uci(): m for m in engine_moves}
 
-    seen: set[chess.Move] = set()
+    seen: set[str] = set()
     hints: list[HintMove] = []
     for m in opening_moves:
-        if m.move not in seen:
-            seen.add(m.move)
-            hints.append(m)
+        uci = m.move.uci()
+        if uci in seen:
+            continue
+        seen.add(uci)
+        engine_match = engine_by_uci.get(uci)
+        hints.append(HintMove(
+            move=m.move,
+            source=Source.OPENING,
+            score=engine_match.score if engine_match else None,
+        ))
     for m in engine_moves:
-        if m.move not in seen:
-            seen.add(m.move)
+        uci = m.move.uci()
+        if uci not in seen:
+            seen.add(uci)
             hints.append(m)
 
-    return hints
+    turn = board.turn
+
+    def sort_key(h: HintMove) -> tuple[int, float]:
+        if h.score is not None:
+            cp = h.score.pov(turn).score(mate_score=100000)
+            return (0, -cp)
+        if h.source == Source.OPENING:
+            return (0, 0)
+        return (1, 0)
+
+    hints.sort(key=sort_key)
+    return hints[:MAX_HINTS]
 
 
 def _suppress(task: asyncio.Task) -> None:
