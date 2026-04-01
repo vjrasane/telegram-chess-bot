@@ -197,15 +197,23 @@ async def chess_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.message.reply_text("No hints available.")
             return
         arrows = []
-        lines = []
+        book_sans = []
+        engine_sans = []
         for hint in hints:
             san = board.san(hint.move)
             color = ARROW_COLOR_OPENING if hint.source == Source.OPENING else ARROW_COLOR_ENGINE
-            label = "book" if hint.source == Source.OPENING else "engine"
             arrows.append(Arrow(hint.move.from_square, hint.move.to_square, color=color))
-            lines.append(f"{san} ({label})")
+            if hint.source == Source.OPENING:
+                book_sans.append(san)
+            else:
+                engine_sans.append(san)
         png = render_board(board, orientation=state.player_color, arrows=arrows)
-        caption = "Hints: " + ", ".join(lines)
+        parts = []
+        if book_sans:
+            parts.append("Book: " + ", ".join(book_sans))
+        if engine_sans:
+            parts.append("Engine: " + ", ".join(engine_sans))
+        caption = "\n".join(parts)
         await update.message.reply_photo(photo=BytesIO(png), caption=caption)
         return
 

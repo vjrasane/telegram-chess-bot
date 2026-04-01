@@ -151,7 +151,7 @@ async def _opening_explorer(board: chess.Board) -> list[HintMove]:
 
     return [
         HintMove(move=chess.Move.from_uci(m.uci), source=Source.OPENING)
-        for m in data.moves[:3]
+        for m in data.moves
     ]
 
 
