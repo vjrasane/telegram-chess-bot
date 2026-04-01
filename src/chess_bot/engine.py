@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 class Source(Enum):
     CLOUD = "cloud"
     STOCKFISH = "stockfish"
+    OPENING = "opening"
 
 
 class AnalysisResult(BaseModel):
@@ -18,6 +19,13 @@ class AnalysisResult(BaseModel):
 
     move: chess.Move
     score: chess.engine.PovScore
+    source: Source
+
+
+class HintMove(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    move: chess.Move
     source: Source
 
 
@@ -34,7 +42,20 @@ class CloudEvalResponse(BaseModel):
     pvs: list[CloudEvalPv]
 
 
+class OpeningMove(BaseModel):
+    uci: str
+    san: str
+    white: int
+    draws: int
+    black: int
+
+
+class OpeningResponse(BaseModel):
+    moves: list[OpeningMove]
+
+
 LICHESS_CLOUD_EVAL_URL = "https://lichess.org/api/cloud-eval"
+LICHESS_OPENING_URL = "https://explorer.lichess.org/masters"
 
 
 async def _cloud_eval(board: chess.Board) -> AnalysisResult:
@@ -117,6 +138,68 @@ async def get_best_move(
     # Cloud eval failed or pending — wait for Stockfish to finish
     _suppress(cloud_task)
     return await stockfish_task
+
+
+async def _opening_explorer(board: chess.Board) -> list[HintMove]:
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(
+            LICHESS_OPENING_URL,
+            params={"fen": board.fen()},
+        )
+        resp.raise_for_status()
+        data = OpeningResponse.model_validate(resp.json())
+
+    return [
+        HintMove(move=chess.Move.from_uci(m.uci), source=Source.OPENING)
+        for m in data.moves[:3]
+    ]
+
+
+async def _stockfish_hints(
+    board: chess.Board, stockfish_path: str, count: int = 3,
+) -> list[HintMove]:
+    transport, engine = await chess.engine.popen_uci(stockfish_path)
+    try:
+        await engine.configure({"Skill Level": 20})
+        results = await engine.analyse(
+            board, chess.engine.Limit(depth=20), multipv=count,
+        )
+        return [
+            HintMove(move=info["pv"][0], source=Source.STOCKFISH)
+            for info in results
+        ]
+    finally:
+        await engine.quit()
+
+
+async def get_hints(
+    board: chess.Board, stockfish_path: str | None = None,
+) -> list[HintMove]:
+    stockfish_path = stockfish_path or find_stockfish()
+
+    opening_task = asyncio.create_task(_opening_explorer(board))
+    engine_task = asyncio.create_task(_stockfish_hints(board, stockfish_path))
+
+    opening_moves: list[HintMove] = []
+    try:
+        opening_moves = await asyncio.wait_for(opening_task, timeout=3.0)
+    except (asyncio.TimeoutError, Exception):
+        _suppress(opening_task)
+
+    engine_moves = await engine_task
+
+    seen: set[chess.Move] = set()
+    hints: list[HintMove] = []
+    for m in opening_moves:
+        if m.move not in seen:
+            seen.add(m.move)
+            hints.append(m)
+    for m in engine_moves:
+        if m.move not in seen:
+            seen.add(m.move)
+            hints.append(m)
+
+    return hints
 
 
 def _suppress(task: asyncio.Task) -> None:
