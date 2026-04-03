@@ -48,6 +48,39 @@ def board_san(board: chess.Board, move: chess.Move) -> str:
     return b.san(move)
 
 
+async def send_hints(message, state: GameState, board: chess.Board) -> None:
+    hints = await get_hints(board)
+    if not hints:
+        return
+    arrows = []
+    book_sans = []
+    engine_sans = []
+    for hint in hints:
+        san = board.san(hint.move)
+        color = ARROW_COLOR_OPENING if hint.source == Source.OPENING else ARROW_COLOR_ENGINE
+        arrows.append(Arrow(hint.move.from_square, hint.move.to_square, color=color))
+        if hint.source == Source.OPENING:
+            book_sans.append(san)
+        else:
+            engine_sans.append(san)
+    png = render_board(board, orientation=state.player_color, arrows=arrows)
+    parts = []
+    if book_sans:
+        parts.append("Book: " + ", ".join(book_sans))
+    if engine_sans:
+        parts.append("Engine: " + ", ".join(engine_sans))
+    caption = "\n".join(parts)
+    buttons = [
+        InlineKeyboardButton(
+            text=board.san(hint.move),
+            callback_data=f"hint:{hint.move.uci()}",
+        )
+        for hint in hints
+    ]
+    markup = InlineKeyboardMarkup([[b] for b in buttons])
+    await message.reply_photo(photo=BytesIO(png), caption=caption, reply_markup=markup)
+
+
 async def play_engine_move(update: Update, state: GameState, board: chess.Board) -> None:
     skill = elo_to_skill(state.elo)
     result = await get_best_move(board, skill=skill)
@@ -84,6 +117,11 @@ async def play_user_move(update: Update, state: GameState, move_str: str) -> Non
         await send_board(update, state, board, _game_over_text(board))
         return
 
+    if state.study:
+        await storage.save(state)
+        await send_hints(update.message, state, board)
+        return
+
     await play_engine_move(update, state, board)
 
 
@@ -101,6 +139,8 @@ async def chess_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 "/chess takeback — undo your last move and the engine's response\n"
                 "/chess replace <move> — replace the engine's last move\n"
                 "/chess hint — show top move suggestions with arrows\n"
+                "/chess study — enter study mode (pick moves for both sides)\n"
+                "/chess continue — exit study mode, engine resumes\n"
                 "/chess resign — resign the current game\n"
                 "/chess help — show this help\n"
                 "Alias: /c"
@@ -192,40 +232,28 @@ async def chess_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if board.turn != state.player_color:
             await update.message.reply_text("It's not your turn.")
             return
-        hints = await get_hints(board)
-        if not hints:
-            await update.message.reply_text("No hints available.")
+        await send_hints(update.message, state, board)
+        return
+
+    if move_str.lower() == "study":
+        state.study = True
+        await storage.save(state)
+        await update.message.reply_text("Study mode on. Both sides show suggestions.")
+        if board.turn != state.player_color:
+            await send_hints(update.message, state, board)
+        return
+
+    if move_str.lower() == "continue":
+        if not state.study:
+            await update.message.reply_text("Not in study mode.")
             return
-        arrows = []
-        book_sans = []
-        engine_sans = []
-        for hint in hints:
-            san = board.san(hint.move)
-            color = ARROW_COLOR_OPENING if hint.source == Source.OPENING else ARROW_COLOR_ENGINE
-            arrows.append(Arrow(hint.move.from_square, hint.move.to_square, color=color))
-            if hint.source == Source.OPENING:
-                book_sans.append(san)
-            else:
-                engine_sans.append(san)
-        png = render_board(board, orientation=state.player_color, arrows=arrows)
-        parts = []
-        if book_sans:
-            parts.append("Book: " + ", ".join(book_sans))
-        if engine_sans:
-            parts.append("Engine: " + ", ".join(engine_sans))
-        caption = "\n".join(parts)
-        buttons = [
-            InlineKeyboardButton(
-                text=board.san(hint.move),
-                callback_data=f"hint:{hint.move.uci()}",
-            )
-            for hint in hints
-        ]
-        rows = [[b] for b in buttons]
-        markup = InlineKeyboardMarkup(rows)
-        await update.message.reply_photo(
-            photo=BytesIO(png), caption=caption, reply_markup=markup,
-        )
+        state.study = False
+        await storage.save(state)
+        if board.turn != state.player_color:
+            await update.message.reply_text("Study mode off. Engine is thinking...")
+            await play_engine_move(update, state, board)
+        else:
+            await update.message.reply_text("Study mode off. Your turn.")
         return
 
     if move_str.lower() == "replace":
@@ -274,7 +302,7 @@ def _game_over_text(board: chess.Board) -> str:
     return "Game over."
 
 
-async def hint_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _apply_callback_move(update: Update, uci: str) -> None:
     query = update.callback_query
     await query.answer()
     chat_id = update.effective_chat.id
@@ -282,10 +310,7 @@ async def hint_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if state is None:
         return
     board = state.board()
-    if board.turn != state.player_color:
-        return
 
-    uci = query.data.removeprefix("hint:")
     try:
         board = apply_move(board, uci)
     except IllegalMoveError:
@@ -304,6 +329,10 @@ async def hint_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     await storage.save(state)
 
+    if state.study:
+        await send_hints(query.message, state, board)
+        return
+
     skill = elo_to_skill(state.elo)
     result = await get_best_move(board, skill=skill)
     board = apply_move(board, result.move.uci())
@@ -321,6 +350,13 @@ async def hint_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     png = render_board(board, orientation=state.player_color)
     await query.message.reply_photo(photo=BytesIO(png), caption=caption)
+
+
+async def hint_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uci = update.callback_query.data.removeprefix("hint:")
+    await _apply_callback_move(update, uci)
+
+
 
 
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

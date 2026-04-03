@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS games (
+    chat_id INTEGER PRIMARY KEY,
+    fen TEXT NOT NULL,
+    elo INTEGER NOT NULL,
+    player_color INTEGER NOT NULL DEFAULT 1,
+    move_history TEXT NOT NULL DEFAULT ''
+);

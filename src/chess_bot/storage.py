@@ -4,6 +4,8 @@ import aiosqlite
 import chess
 from pydantic import BaseModel
 
+from chess_bot.migrations import migrate
+
 DEFAULT_DB_PATH = Path("chess_bot.db")
 
 
@@ -13,6 +15,7 @@ class GameState(BaseModel):
     elo: int
     player_color: bool  # chess.WHITE = True, chess.BLACK = False
     move_history: str
+    study: bool = False
 
     def board(self) -> chess.Board:
         return chess.Board(self.fen)
@@ -25,18 +28,7 @@ class Storage:
 
     async def open(self) -> None:
         self._db = await aiosqlite.connect(self._db_path)
-        await self._db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS games (
-                chat_id INTEGER PRIMARY KEY,
-                fen TEXT NOT NULL,
-                elo INTEGER NOT NULL,
-                player_color INTEGER NOT NULL DEFAULT 1,
-                move_history TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
-        await self._db.commit()
+        await migrate(self._db)
 
     async def close(self) -> None:
         if self._db:
@@ -45,7 +37,7 @@ class Storage:
     async def get(self, chat_id: int) -> GameState | None:
         assert self._db
         async with self._db.execute(
-            "SELECT chat_id, fen, elo, player_color, move_history FROM games WHERE chat_id = ?",
+            "SELECT chat_id, fen, elo, player_color, move_history, study FROM games WHERE chat_id = ?",
             (chat_id,),
         ) as cursor:
             row = await cursor.fetchone()
@@ -54,21 +46,24 @@ class Storage:
             return GameState(
                 chat_id=row[0], fen=row[1], elo=row[2],
                 player_color=bool(row[3]), move_history=row[4],
+                study=bool(row[5]),
             )
 
     async def save(self, state: GameState) -> None:
         assert self._db
         await self._db.execute(
             """
-            INSERT INTO games (chat_id, fen, elo, player_color, move_history)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO games (chat_id, fen, elo, player_color, move_history, study)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
                 fen = excluded.fen,
                 elo = excluded.elo,
                 player_color = excluded.player_color,
-                move_history = excluded.move_history
+                move_history = excluded.move_history,
+                study = excluded.study
             """,
-            (state.chat_id, state.fen, state.elo, int(state.player_color), state.move_history),
+            (state.chat_id, state.fen, state.elo, int(state.player_color),
+             state.move_history, int(state.study)),
         )
         await self._db.commit()
 
